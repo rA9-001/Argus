@@ -23,13 +23,36 @@ screen or the clipboard:
 
 | Step | Time |
 | --- | --- |
-| Draw a mouse move | 0.5 ms |
+| Draw a mouse move | 0.4 ms |
 | Encode 1920×1080 as PNG, a screenshot of a text editor | 5 ms (WIC: 27 ms) |
-| Encode 1920×1080 as PNG, a photo | 17 ms (WIC: 105 ms) |
+| Encode 1920×1080 as PNG, a photo | 20 ms (WIC: 105 ms) |
 
 The PNG files are also about 12% smaller than those from WIC.
 
+## Processor time
+
+A gaming mouse reports a thousand moves per second, and no display shows that many frames. After
+each frame that follows a move, Argus sleeps until the display is ready for the next one, and
+Windows combines the moves in between. Only the pen gets all of them. How much of one core that
+takes while the mouse is moving, on a 144 Hz display:
+
+| | 2.0 | 2.1 |
+| --- | --- | --- |
+| Looking around | 75% | 14% |
+| Dragging a selection | 72% | 19% |
+| Drawing a rectangle | 187% | 16% |
+| Drawing an ellipse | 151% | 33% |
+| Drawing with the pen | 20% | 12% |
+
+Opening the overlay takes 20 ms of processor time instead of 49 ms. An overlay that is open while
+nothing moves takes none, and neither does the tray.
+
 ## Memory
+
+With the overlay open on the desktop above, Argus has 23 MB for itself. Nearly all of it is the
+captured image; there is no second one to draw on (see *Strips* below). An image on the clipboard
+is there once as PNG and once as a bitmap with 24 bits per pixel. Windows makes the other bitmap
+formats out of that one when a program asks for them.
 
 Windows leaves a copy of the whole screen mapped into every process that ever read it: 16 MB on
 the desktop above, for as long as the process runs. When nothing was captured for 30 seconds,
@@ -48,12 +71,15 @@ below 1 MB. The next capture is about 5 ms slower, which is why it does not happ
   magnifier, the edge of the selection. Only those are drawn again and copied to the screen, never
   the rectangle around all of them. A test plays thousands of random events and compares every
   frame with a complete repaint.
+- **Strips.** A frame is put together in a strip of 128 rows, copied to the window, and the next
+  strip is drawn over it. The strip fits into the cache of the processor, so one thread draws the
+  first frame faster than all cores did with an image as large as the screen.
 - **Shapes are distance functions.** Every line, box, ellipse and arrow is a function that tells
   how far a pixel is from its edge, which directly gives the smooth edge. That replaces GDI+.
 - **Text is drawn with GDI**, so it looks like the rest of Windows. The toolbar uses ClearType;
   the text tool and the step numbers use grayscale, because subpixel colour fringes are wrong in a
   file that gets scaled or viewed on another display.
-- **The PNG encoder uses all cores.** The image is cut into strips that are filtered and
+- **The PNG encoder uses up to eight threads.** The image is cut into strips that are filtered and
   compressed independently, each with the end of the strip above as its dictionary, and joined
   into one ordinary PNG stream. The file for the clipboard and the one on the disk is the same,
   and is made once.
@@ -137,7 +163,7 @@ src\raster.rs    shapes with smooth edges, blending
 src\png.rs       PNG encoder
 src\output.rs    clipboard, save dialog, files
 src\keys.rs      elevated helper that keeps the hotkeys alive over administrator windows
-src\threads.rs   spreads work over all cores
+src\threads.rs   spreads work over several cores
 src\text.rs      UTF-16 strings and formatting
 src\diagnose.rs  --trace and --bench
 src\runtime.rs   allocator, panic handler and what else a runtime would bring

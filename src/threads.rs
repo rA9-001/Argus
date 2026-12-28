@@ -1,4 +1,4 @@
-//! Work that is spread over all cores.
+//! Work that is spread over several cores.
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -11,8 +11,8 @@ use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, CreateThread, GetActiveProcessorCount, INFINITE, WaitForMultipleObjects,
 };
 
-/// More do not help: memory is the limit then.
-const MOST: usize = 16;
+/// Twice as many would encode an image hardly faster, for a quarter more work and 5 MB more memory.
+const MOST: usize = 8;
 
 struct Job<'a> {
     next: AtomicUsize,

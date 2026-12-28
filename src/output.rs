@@ -12,7 +12,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows_sys::Win32::System::Threading::Sleep;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 
@@ -46,25 +46,42 @@ impl Block {
         })
     }
 
-    /// The header and the rows, the last one first: what every program understands.
-    unsafe fn bitmap<T>(header: &T, image: &Surface) -> Block {
+    /// What every program understands: a header and the rows, the last one first, without a
+    /// fourth channel. Windows makes `CF_DIBV5` and `CF_BITMAP` out of it for those who ask.
+    unsafe fn bitmap(image: &Surface) -> Block {
         struct Target(*mut u8);
         unsafe impl Sync for Target {}
 
-        let header_size = size_of::<T>();
+        const HEADER: usize = size_of::<BITMAPINFOHEADER>();
         let (width, height) = (image.width as usize, image.height as usize);
-        Block::new(header_size + width * height * 4, &|to| {
-            to.copy_from_nonoverlapping((&raw const *header).cast(), header_size);
-            let to = Target(to.add(header_size));
+        let row = (width * 3).next_multiple_of(4);
+        let header = BITMAPINFOHEADER {
+            biSize: HEADER as u32,
+            biWidth: image.width,
+            biHeight: image.height,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB,
+            biSizeImage: (row * height) as u32,
+            ..core::mem::zeroed()
+        };
+        Block::new(HEADER + row * height, &|to| {
+            to.copy_from_nonoverlapping((&raw const header).cast(), HEADER);
+            let to = Target(to.add(HEADER));
             let pixels = image.pixels();
             // Most of the time goes into getting the memory, which several threads do faster.
-            let rows = (256 * 1024usize).div_ceil(width * 4);
+            let rows = (256 * 1024usize).div_ceil(row);
             parallel(height.div_ceil(rows), &|part| {
                 let to = &to;
-                for row in part * rows..((part + 1) * rows).min(height) {
-                    let from = &pixels[(height - 1 - row) * width..][..width];
-                    to.0.add(row * width * 4)
-                        .copy_from_nonoverlapping(from.as_ptr().cast(), width * 4);
+                for y in part * rows..((part + 1) * rows).min(height) {
+                    let from = &pixels[(height - 1 - y) * width..][..width];
+                    let to = core::slice::from_raw_parts_mut(to.0.add(y * row), row);
+                    let (to, rest) = to.split_at_mut(width * 3);
+                    for (to, from) in to.as_chunks_mut::<3>().0.iter_mut().zip(from) {
+                        let [blue, green, red, _] = from.to_le_bytes();
+                        *to = [blue, green, red];
+                    }
+                    rest.fill(0);
                 }
             });
         })
@@ -100,54 +117,19 @@ unsafe fn open_clipboard(owner: HWND) -> bool {
     false
 }
 
-/// An image in the formats the clipboard gets: PNG, `CF_DIBV5` and `CF_DIB`.
-pub struct Copy([Block; 3]);
+/// An image in the formats the clipboard gets: PNG and `CF_DIB`.
+pub struct Copy([Block; 2]);
 
 impl Copy {
     pub unsafe fn new(image: &Surface, png: &[u8]) -> Copy {
-        let size = (image.width * image.height * 4) as u32;
-        let simple = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: image.width,
-            biHeight: image.height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: size,
-            ..core::mem::zeroed()
-        };
-        let detailed = BITMAPV5HEADER {
-            bV5Size: size_of::<BITMAPV5HEADER>() as u32,
-            bV5Width: image.width,
-            bV5Height: image.height,
-            bV5Planes: 1,
-            bV5BitCount: 32,
-            bV5Compression: BI_BITFIELDS,
-            bV5SizeImage: size,
-            bV5RedMask: 0x00FF0000,
-            bV5GreenMask: 0x0000FF00,
-            bV5BlueMask: 0x000000FF,
-            bV5AlphaMask: 0xFF000000,
-            bV5CSType: 0x7352_4742, // LCS_sRGB
-            bV5Intent: LCS_GM_IMAGES as u32,
-            ..core::mem::zeroed()
-        };
-        Copy([
-            Block::copy_of(png),
-            Block::bitmap(&detailed, image),
-            Block::bitmap(&simple, image),
-        ])
+        Copy([Block::copy_of(png), Block::bitmap(image)])
     }
 
     pub unsafe fn put_on_clipboard(self, owner: HWND) -> bool {
         if !open_clipboard(owner) {
             return false;
         }
-        let formats = [
-            RegisterClipboardFormatW(w!("PNG")),
-            CF_DIBV5 as u32,
-            CF_DIB as u32,
-        ];
+        let formats = [RegisterClipboardFormatW(w!("PNG")), CF_DIB as u32];
         let mut taken = false;
         for (block, format) in self.0.into_iter().zip(formats) {
             taken |= block.offer(format);
@@ -224,15 +206,17 @@ mod tests {
             let png = encode(&image);
             let copy = Copy::new(&image, &png);
             assert_eq!(bytes(&copy.0[0])[..png.len()], png);
-            for (block, header) in copy.0[1..].iter().zip([124, 40]) {
-                let data = bytes(block);
-                let field = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-                assert_eq!([field(0), field(4), field(8)], [header, 333, 77]);
-                assert_eq!(field(12), 1 | 32 << 16);
-                let pixels = data[header as usize..][..333 * 77 * 4].as_chunks::<4>().0;
-                let mut rows = pixels.as_chunks::<333>().0.iter().rev().flatten();
-                let same = |pixel: &u32| rows.next() == Some(&pixel.to_le_bytes());
-                assert!(image.pixels().iter().all(same));
+            let data = bytes(&copy.0[1]);
+            let field = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            assert_eq!([field(0), field(4), field(8)], [40, 333, 77]);
+            assert_eq!([field(12), field(16)], [1 | 24 << 16, BI_RGB]);
+            // 333 pixels are 999 bytes, and rows end at a multiple of four.
+            let rows = data[40..][..1000 * 77].as_chunks::<1000>().0;
+            for (row, pixels) in rows.iter().rev().zip(image.pixels().as_chunks::<333>().0) {
+                let pixels = pixels
+                    .iter()
+                    .flat_map(|pixel| pixel.to_le_bytes()[..3].to_vec());
+                assert!(row.iter().copied().eq(pixels.chain([0])));
             }
         }
     }

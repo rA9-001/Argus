@@ -423,6 +423,22 @@ fn colours_are_mixed_exactly() {
     let from: Vec<u32> = (0..256)
         .map(|i| i | (255 - i) << 8 | (i ^ 0x55) << 16)
         .collect();
+    for alpha in 0..=255 {
+        let mut pixels = from.clone();
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 255,
+            bottom: 1,
+        };
+        draw_on(&mut pixels, 256, &[area], |canvas| {
+            canvas.fill(area, 0xABCDEF, alpha)
+        });
+        for (pixel, &from) in pixels[..255].iter().zip(&from) {
+            assert_eq!(*pixel, blend(from, 0xABCDEF, alpha), "{from} at {alpha}");
+        }
+        assert_eq!(pixels[255], from[255]);
+    }
     let mut to = vec![0; from.len()];
     for alpha in 0..=240 {
         // Not a multiple of four, so that the rest is covered too.

@@ -4,7 +4,7 @@ use core::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Globalization::{CP_UTF8, WideCharToMultiByte};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GdiFlush};
+use windows_sys::Win32::Graphics::Gdi::DeleteObject;
 use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, GetTempPathW, OPEN_ALWAYS};
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -180,8 +180,7 @@ pub unsafe fn bench() {
     let draw = |overlay: &mut Overlay| {
         let region = overlay.refresh();
         let parts = parts_of(region, &overlay.image.area());
-        paint::frame(overlay, region, parts);
-        GdiFlush();
+        paint::frame(overlay, &parts, &mut |_, _| ());
         DeleteObject(region);
     };
     let all = [RECT {
@@ -197,10 +196,7 @@ pub unsafe fn bench() {
     overlay.move_cursor(middle);
     draw(&mut overlay);
     measure("draw the first frame", 15, &mut || {
-        let region = windows_sys::Win32::Graphics::Gdi::CreateRectRgnIndirect(&all[0]);
-        paint::frame(&overlay, region, all.to_vec());
-        GdiFlush();
-        DeleteObject(region);
+        paint::frame(&overlay, &all, &mut |_, _| ());
     });
     let mut step = 0;
     let mut wander = |overlay: &mut Overlay| {

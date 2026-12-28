@@ -39,9 +39,6 @@ pub struct Canvas {
     pub clips: Vec<RECT>,
 }
 
-/// Threads only share one to work on different rows.
-unsafe impl Sync for Canvas {}
-
 pub fn sqrt(value: f32) -> f32 {
     unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value))) }
 }
@@ -75,6 +72,35 @@ pub fn blend(pixel: u32, color: u32, alpha: u32) -> u32 {
         ((from * (256 - alpha) as u64 + to * alpha as u64) >> 8) as u32 & mask
     };
     mix(0xFF00FF) | mix(0x00FF00)
+}
+
+/// The same as `blend` for many pixels, four at a time.
+fn tint(pixels: &mut [u32], color: u32, alpha: u32) {
+    if alpha == 255 {
+        return pixels.fill(color);
+    }
+    let (fours, rest) = pixels.as_chunks_mut::<4>();
+    for four in fours {
+        unsafe {
+            let part = (alpha + (alpha >> 7)) as i16;
+            let (zero, keep) = (_mm_setzero_si128(), _mm_set1_epi16(256 - part));
+            let color = _mm_unpacklo_epi8(_mm_set1_epi32(color as i32), zero);
+            let add = _mm_mullo_epi16(color, _mm_set1_epi16(part));
+            let mix = |v| _mm_srli_epi16::<8>(_mm_add_epi16(_mm_mullo_epi16(v, keep), add));
+            let old = _mm_loadu_si128(four.as_ptr().cast());
+            let (low, high) = (_mm_unpacklo_epi8(old, zero), _mm_unpackhi_epi8(old, zero));
+            _mm_storeu_si128(
+                four.as_mut_ptr().cast(),
+                _mm_and_si128(
+                    _mm_packus_epi16(mix(low), mix(high)),
+                    _mm_set1_epi32(0xFF_FFFF),
+                ),
+            );
+        }
+    }
+    for pixel in rest {
+        *pixel = blend(*pixel, color, alpha);
+    }
 }
 
 /// The distance to a line from `a` to `b`.
@@ -158,6 +184,11 @@ impl Canvas {
         }
     }
 
+    /// Whether anything of an area is visible.
+    pub fn sees(&self, area: &RECT) -> bool {
+        self.clips.iter().any(|clip| overlap(clip, area).is_some())
+    }
+
     /// Calls `draw` for the parts of an area that are visible.
     fn visible(&self, area: &RECT, mut draw: impl FnMut(RECT)) {
         self.clips
@@ -170,50 +201,64 @@ impl Canvas {
     pub fn fill(&self, area: RECT, color: u32, alpha: u32) {
         self.visible(&area, |part| {
             for y in part.top..part.bottom {
-                let row = self.row(y, part.left, part.right);
-                if alpha == 255 {
-                    row.fill(color);
-                } else {
-                    row.iter_mut()
-                        .for_each(|pixel| *pixel = blend(*pixel, color, alpha));
-                }
+                tint(self.row(y, part.left, part.right), color, alpha);
             }
         });
     }
 
     /// Draws the inside of a shape. With a `stroke`, which is half of its width, only the outline.
     pub fn draw(&self, shape: &Shape, stroke: Option<f32>, color: u32, alpha: u32) {
-        const BLOCK: i32 = 16;
         let distance = |x: f32, y: f32, safe| match stroke {
             Some(stroke) => shape.distance(at(x, y), safe).abs() - stroke,
             None => shape.distance(at(x, y), safe),
         };
         self.visible(&shape.bounds(stroke.unwrap_or(0.0) + 1.0), |part| {
-            for top in (part.top..part.bottom).step_by(BLOCK as usize) {
-                for left in (part.left..part.right).step_by(BLOCK as usize) {
-                    // From its middle, a whole block can be told to be empty or full.
-                    let half = BLOCK as f32 / 2.0;
-                    let reach = half * 1.415 + 0.5;
-                    let middle = distance(left as f32 + half, top as f32 + half, true);
-                    if middle > reach {
-                        continue;
+            self.draw_blocks(&part, 16, &distance, stroke.is_none(), color, alpha);
+        });
+    }
+
+    /// From its middle, a whole block can be told to be empty or full. One that is neither is
+    /// looked at again in smaller blocks, and only the smallest ones pixel by pixel.
+    fn draw_blocks(
+        &self,
+        part: &RECT,
+        size: i32,
+        distance: &impl Fn(f32, f32, bool) -> f32,
+        is_solid: bool,
+        color: u32,
+        alpha: u32,
+    ) {
+        let half = size as f32 / 2.0;
+        let reach = half * 1.415 + 0.5;
+        for top in (part.top..part.bottom).step_by(size as usize) {
+            for left in (part.left..part.right).step_by(size as usize) {
+                let middle = distance(left as f32 + half, top as f32 + half, true);
+                if middle > reach {
+                    continue;
+                }
+                let block = RECT {
+                    left,
+                    top,
+                    right: (left + size).min(part.right),
+                    bottom: (top + size).min(part.bottom),
+                };
+                if is_solid && middle < -reach {
+                    for y in top..block.bottom {
+                        tint(self.row(y, left, block.right), color, alpha);
                     }
-                    let right = (left + BLOCK).min(part.right);
-                    for y in top..(top + BLOCK).min(part.bottom) {
-                        let row = self.row(y, left, right);
-                        for (x, pixel) in (left..).zip(row) {
-                            let alpha = if stroke.is_none() && middle < -reach {
-                                alpha
-                            } else {
-                                let edge = distance(x as f32 + 0.5, y as f32 + 0.5, false);
-                                ((0.5 - edge).clamp(0.0, 1.0) * alpha as f32 + 0.5) as u32
-                            };
-                            *pixel = blend(*pixel, color, alpha);
+                } else if size > 4 {
+                    self.draw_blocks(&block, size / 4, distance, is_solid, color, alpha);
+                } else {
+                    for y in top..block.bottom {
+                        for (x, pixel) in (left..).zip(self.row(y, left, block.right)) {
+                            let edge = distance(x as f32 + 0.5, y as f32 + 0.5, false);
+                            let alpha = (0.5 - edge).clamp(0.0, 1.0) * alpha as f32 + 0.5;
+                            *pixel = blend(*pixel, color, alpha as u32);
                         }
                     }
                 }
             }
-        });
+        }
     }
 
     /// Draws a line through many points, as one shape. `stroke` is half of its width.

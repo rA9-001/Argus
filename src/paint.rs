@@ -13,7 +13,6 @@ use crate::overlay::{Cmd, Overlay, Shape, Tool};
 use crate::raster::Shape::{Box, Ellipse, Line, Polygon};
 use crate::raster::{Canvas, Point, at, blend, dim, overlap, sqrt};
 use crate::text::{Text, hex, number};
-use crate::threads::parallel;
 
 const PANEL: u32 = 0x1A1B20;
 const PANEL_EDGE: u32 = 0x444650;
@@ -285,11 +284,7 @@ fn pixelate(canvas: &Canvas, image: &Surface, area: RECT, block: i32) {
             let Some(source) = overlap(&cell, &image.area()) else {
                 continue;
             };
-            if !canvas
-                .clips
-                .iter()
-                .any(|clip| overlap(clip, &cell).is_some())
-            {
+            if !canvas.sees(&cell) {
                 continue;
             }
             let (mut sums, mut count) = ([0u32; 3], 0);
@@ -407,18 +402,6 @@ pub unsafe fn export(overlay: &Overlay, area: &RECT) -> Option<Surface> {
     for shape in &overlay.shapes {
         draw_shape(&canvas, out.dc, &overlay.image, shape);
     }
-    // GDI leaves the opacity at zero.
-    let rows = 256;
-    let full = |part: usize| {
-        let top = area.top + part as i32 * rows;
-        for y in top..(top + rows).min(area.bottom) {
-            canvas
-                .row(y, area.left, area.right)
-                .iter_mut()
-                .for_each(|pixel| *pixel |= 0xFF << 24);
-        }
-    };
-    parallel((height as usize).div_ceil(rows as usize), &full);
     Some(out)
 }
 
@@ -524,8 +507,11 @@ impl Toolbar {
     }
 }
 
-/// The name of the item under the cursor, and where it is shown.
-pub unsafe fn tip(overlay: &Overlay) -> Option<(Text, RECT)> {
+/// A text in a small box, and where it is.
+pub type Label = Option<(Text, RECT)>;
+
+/// The name of the item under the cursor.
+pub unsafe fn tip(overlay: &Overlay) -> Label {
     let toolbar = overlay.toolbar()?;
     let (item, area) = toolbar
         .items()
@@ -546,7 +532,7 @@ pub unsafe fn tip(overlay: &Overlay) -> Option<(Text, RECT)> {
 }
 
 /// The size of the selection, above its upper left corner.
-pub unsafe fn badge(overlay: &Overlay) -> Option<(Text, RECT)> {
+pub unsafe fn badge(overlay: &Overlay) -> Label {
     let selection = overlay.selection?;
     let px = |length| scaled(overlay.home_scale, length);
     let (width, height) = (
@@ -572,7 +558,7 @@ pub unsafe fn badge(overlay: &Overlay) -> Option<(Text, RECT)> {
 }
 
 /// What can be done, as long as nothing is selected.
-pub unsafe fn hint(overlay: &Overlay) -> Option<(Text, RECT)> {
+pub unsafe fn hint(overlay: &Overlay) -> Label {
     if overlay.selection.is_some() {
         return None;
     }
@@ -642,17 +628,13 @@ fn panel(canvas: &Canvas, area: &RECT, radius: i32, alpha: u32, edge_alpha: u32)
     canvas.draw(&inner, Some(0.5), PANEL_EDGE, edge_alpha);
 }
 
-unsafe fn pill(canvas: &Canvas, dc: HDC, label: (Text, RECT), scale: f32, ink: u32, alpha: u32) {
-    let (text, area) = label;
-    panel(canvas, &area, scaled(scale, 5), alpha, 200);
-    write(
-        dc,
-        &text,
-        area,
-        ink,
-        CENTERED,
-        Font::chrome(scaled(scale, 12)),
-    );
+unsafe fn pill(canvas: &Canvas, dc: HDC, label: &Label, scale: f32, ink: u32, alpha: u32) {
+    let Some((text, area)) = label else { return };
+    if canvas.sees(area) {
+        panel(canvas, area, scaled(scale, 5), alpha, 200);
+        let font = Font::chrome(scaled(scale, 12));
+        write(dc, text, *area, ink, CENTERED, font);
+    }
 }
 
 /// Lines around a rectangle.
@@ -788,11 +770,7 @@ unsafe fn draw_toolbar(canvas: &Canvas, dc: HDC, overlay: &Overlay, toolbar: &To
     panel(canvas, &toolbar.area, px(8), 244, 220);
 
     for (item, area) in toolbar.items() {
-        if !canvas
-            .clips
-            .iter()
-            .any(|clip| overlap(clip, &grow(&area, 2)).is_some())
-        {
+        if !canvas.sees(&grow(&area, 2)) {
             continue;
         }
         let (width, height) = (
@@ -926,94 +904,99 @@ unsafe fn draw_magnifier(canvas: &Canvas, dc: HDC, overlay: &Overlay, area: &REC
 }
 
 /// The frozen screen, dimmed except for the selection, or less at the window under the cursor.
-unsafe fn draw_base(overlay: &Overlay, clips: &[RECT]) {
+unsafe fn draw_base(canvas: &Canvas, overlay: &Overlay) {
     let strength = crate::config().dim;
     let keep = match (overlay.selection, overlay.snap) {
         (Some(selection), _) => Some((selection, 0)),
         (None, snap) => snap.map(|snap| (snap, strength / 3)),
     };
-    let width = overlay.image.width as usize;
-    let (image, back) = (&overlay.image, &overlay.back);
-    let rows = |clip: &RECT, top: i32, bottom: i32| {
-        for y in top..bottom {
-            let start = y as usize * width;
-            let from = &image.pixels()[start..][..width];
-            let to = unsafe { core::slice::from_raw_parts_mut(back.pixels.add(start), width) };
-            let (left, right) = (clip.left as usize, clip.right as usize);
-            let (mut low, mut high, mut soft) = (right, right, 0);
+    let image = &overlay.image;
+    for clip in &canvas.clips {
+        for y in clip.top..clip.bottom {
+            let start = (y * image.width) as usize;
+            let from = &image.pixels()[start..][clip.left as usize..clip.right as usize];
+            let to = canvas.row(y, clip.left, clip.right);
+            let (mut low, mut high, mut soft) = (to.len(), to.len(), 0);
             if let Some((keep, strength)) = keep
                 && (keep.top..keep.bottom).contains(&y)
             {
-                low = (keep.left.max(0) as usize).clamp(left, right);
-                high = (keep.right.max(0) as usize).clamp(low, right);
+                low = (keep.left - clip.left).clamp(0, to.len() as i32) as usize;
+                high = (keep.right - clip.left).clamp(low as i32, to.len() as i32) as usize;
                 soft = strength;
             }
-            dim(&mut to[left..low], &from[left..low], DIM, strength);
+            dim(&mut to[..low], &from[..low], DIM, strength);
             if soft == 0 {
                 to[low..high].copy_from_slice(&from[low..high]);
             } else {
                 dim(&mut to[low..high], &from[low..high], DIM, soft);
             }
-            dim(&mut to[high..right], &from[high..right], DIM, strength);
-        }
-    };
-    for clip in clips {
-        // Only worth it for a large part of a screen, as in the first frame.
-        const BAND: i32 = 64;
-        let bands = (clip.bottom - clip.top + BAND - 1) / BAND;
-        if (clip.right - clip.left) * (clip.bottom - clip.top) < 512 * 1024 {
-            rows(clip, clip.top, clip.bottom);
-        } else {
-            parallel(bands as usize, &|band| {
-                let top = clip.top + band as i32 * BAND;
-                rows(clip, top, (top + BAND).min(clip.bottom));
-            });
+            dim(&mut to[high..], &from[high..], DIM, strength);
         }
     }
 }
 
-/// Draws the parts of the overlay that are in `region`, which is made up of `clips`.
-pub unsafe fn frame(overlay: &Overlay, region: HRGN, clips: Vec<RECT>) {
+/// Draws parts of the overlay, one strip of the screen after the other. `show` gets each strip,
+/// where it belongs, and which parts of it are done.
+///
+/// A strip fits into the cache of the processor, and there is no second image as large as the
+/// screen.
+pub unsafe fn frame(overlay: &Overlay, parts: &[RECT], show: &mut dyn FnMut(i32, &[RECT])) {
+    let strip = &overlay.strip;
+    let top = parts.iter().map(|part| part.top).min().unwrap_or(0);
+    let bottom = parts.iter().map(|part| part.bottom).max().unwrap_or(0);
+    let shapes: Vec<(&Shape, RECT)> = overlay
+        .shapes
+        .iter()
+        .chain(&overlay.live)
+        .map(|shape| (shape, bounds(strip.dc, shape)))
+        .collect();
+    for top in (top..bottom).step_by(strip.height as usize) {
+        let area = rect(0, top, strip.width, strip.height);
+        let canvas = Canvas {
+            pixels: strip.pixels,
+            width: strip.width,
+            origin: POINT { x: 0, y: top },
+            clips: parts
+                .iter()
+                .filter_map(|part| overlap(part, &area))
+                .collect(),
+        };
+        if !canvas.clips.is_empty() {
+            SetViewportOrgEx(strip.dc, 0, -top, null_mut());
+            draw_strip(&canvas, strip.dc, overlay, &shapes);
+            show(top, &canvas.clips);
+            GdiFlush(); // The next strip is drawn over this one.
+        }
+    }
+}
+
+unsafe fn draw_strip(canvas: &Canvas, dc: HDC, overlay: &Overlay, shapes: &[(&Shape, RECT)]) {
     let accent = crate::config().accent;
-    let dc = overlay.back.dc;
-    draw_base(overlay, &clips);
-    SelectClipRgn(dc, region);
-    let origin = POINT { x: 0, y: 0 };
-    let (pixels, width) = (overlay.back.pixels, overlay.back.width);
-    let canvas = Canvas {
-        pixels,
-        width,
-        origin,
-        clips,
-    };
-    let canvas = &canvas;
+    let labels = overlay.labels();
+    draw_base(canvas, overlay);
 
     if let Some(selection) = overlay.selection {
-        let inside = canvas
-            .clips
-            .iter()
-            .filter_map(|clip| overlap(clip, &selection))
-            .collect();
         let part = Canvas {
-            clips: inside,
+            clips: canvas
+                .clips
+                .iter()
+                .filter_map(|clip| overlap(clip, &selection))
+                .collect(),
             ..*canvas
         };
-        if !part.clips.is_empty() {
-            IntersectClipRect(
-                dc,
-                selection.left,
-                selection.top,
-                selection.right,
-                selection.bottom,
-            );
-            for shape in overlay.shapes.iter().chain(&overlay.live) {
-                let area = bounds(dc, shape);
-                if part.clips.iter().any(|clip| overlap(clip, &area).is_some()) {
-                    draw_shape(&part, dc, &overlay.image, shape);
-                }
+        let (left, top, right, bottom) = (
+            selection.left,
+            selection.top,
+            selection.right,
+            selection.bottom,
+        );
+        IntersectClipRect(dc, left, top, right, bottom);
+        for (shape, area) in shapes {
+            if part.sees(area) {
+                draw_shape(&part, dc, &overlay.image, shape);
             }
-            SelectClipRgn(dc, region);
         }
+        SelectClipRgn(dc, null_mut());
         let px = |length| scaled(overlay.home_scale, length);
         if let Some(shape) = overlay.edited()
             && overlay.caret
@@ -1026,12 +1009,6 @@ pub unsafe fn frame(overlay: &Overlay, region: HRGN, clips: Vec<RECT>) {
         }
 
         frame_lines(canvas, &selection, accent, px(1));
-        let (left, top, right, bottom) = (
-            selection.left,
-            selection.top,
-            selection.right,
-            selection.bottom,
-        );
         if overlay.is_ready() && (right - left).min(bottom - top) >= px(20) {
             let radius = px(5).max(3) as f32;
             let stroke = (px(2) as f32 * 0.8).max(1.4) / 2.0;
@@ -1051,29 +1028,26 @@ pub unsafe fn frame(overlay: &Overlay, region: HRGN, clips: Vec<RECT>) {
                 canvas.draw(&handle, Some(stroke), accent, 255);
             }
         }
-        if let Some(badge) = badge(overlay) {
-            pill(canvas, dc, badge, overlay.home_scale, INK, 236);
-        }
+        pill(canvas, dc, &labels.badge, overlay.home_scale, INK, 236);
     } else {
-        guides(overlay)
-            .into_iter()
-            .for_each(|line| canvas.fill(line, accent, 120));
+        for line in guides(overlay) {
+            canvas.fill(line, accent, 120);
+        }
         if let Some(snap) = overlay.snap {
             frame_lines(canvas, &snap, accent, scaled(overlay.scale, 2));
         }
-        if let Some(hint) = hint(overlay) {
-            pill(canvas, dc, hint, overlay.scale, INK_MUTED, 210);
-        }
+        pill(canvas, dc, &labels.hint, overlay.scale, INK_MUTED, 210);
     }
 
     if let Some(toolbar) = overlay.toolbar() {
-        draw_toolbar(canvas, dc, overlay, &toolbar);
-        if let Some(tip) = tip(overlay) {
-            pill(canvas, dc, tip, toolbar.scale, INK, 240);
+        if canvas.sees(&toolbar.area) {
+            draw_toolbar(canvas, dc, overlay, &toolbar);
         }
+        pill(canvas, dc, &labels.tip, toolbar.scale, INK, 240);
     }
-    if let Some(area) = magnifier(overlay) {
+    if let Some(area) = magnifier(overlay)
+        && canvas.sees(&area)
+    {
         draw_magnifier(canvas, dc, overlay, &area);
     }
-    SelectClipRgn(dc, null_mut());
 }

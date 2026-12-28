@@ -5,6 +5,7 @@ use core::mem::{replace, take, zeroed};
 use core::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -16,7 +17,7 @@ use crate::capture::{self, Surface, Windows, contains};
 use crate::config::Grab;
 use crate::diagnose::{Clock, trace};
 use crate::output::{self, Copy as Copied};
-use crate::paint::{self, COLORS, Toolbar, grow, scaled};
+use crate::paint::{self, COLORS, Label, Toolbar, grow, scaled};
 use crate::raster::overlap;
 use crate::text::{Text, hex, number};
 use crate::tray::{self, toast};
@@ -98,8 +99,8 @@ pub struct Overlay {
     /// The captured area, in the coordinates of Windows.
     pub screen: RECT,
     pub image: Surface,
-    /// Frames are put together here, then shown at once.
-    pub back: Surface,
+    /// A part of a frame is put together here, then shown at once.
+    pub strip: Surface,
     windows: Windows,
 
     pub selection: Option<RECT>,
@@ -134,18 +135,23 @@ pub struct Overlay {
 }
 
 /// What is on the screen besides annotations. From two of these, `refresh` tells what to draw.
-#[derive(Clone, Copy, Default)]
 struct View {
     selection: Option<RECT>,
     snap: Option<RECT>,
     ready: bool,
     guides: Option<[RECT; 2]>,
     toolbar: Option<RECT>,
-    /// Magnifier, hint, badge and tip.
-    labels: [Option<RECT>; 4],
+    magnifier: Option<RECT>,
+    labels: Labels,
     cursor: POINT,
     /// What the toolbar shows: item under the cursor, tool, colour, width, undo and redo.
     look: Option<(Option<Cmd>, Tool, u32, i32, bool, bool)>,
+}
+
+pub struct Labels {
+    pub hint: Label,
+    pub badge: Label,
+    pub tip: Label,
 }
 
 static OVERLAY: Global<Overlay> = Global::new(Overlay::new());
@@ -158,6 +164,12 @@ static HOLD: Global<bool> = Global::new(false);
 unsafe fn overlay() -> &'static mut Overlay {
     &mut *OVERLAY.get()
 }
+
+/// The next frame is there because the mouse has moved.
+static MOVED: Global<bool> = Global::new(false);
+
+/// How many rows of the screen are drawn at once.
+const STRIP: i32 = 128;
 
 const CARET_TIMER: usize = 1;
 /// Closes an overlay that never came to the front.
@@ -194,7 +206,7 @@ impl Overlay {
             window: null_mut(),
             screen: NO_AREA,
             image: Surface::NONE,
-            back: Surface::NONE,
+            strip: Surface::NONE,
             windows: Windows::NONE,
             selection: None,
             snap: None,
@@ -221,7 +233,12 @@ impl Overlay {
                 ready: false,
                 guides: None,
                 toolbar: None,
-                labels: [None; 4],
+                magnifier: None,
+                labels: Labels {
+                    hint: None,
+                    badge: None,
+                    tip: None,
+                },
                 cursor: POINT { x: 0, y: 0 },
                 look: None,
             },
@@ -235,10 +252,10 @@ impl Overlay {
         let Some(image) = capture::screen(&self.screen) else {
             return false;
         };
-        let Some(back) = Surface::new(image.width, image.height) else {
+        let Some(strip) = Surface::new(image.width, STRIP) else {
             return false;
         };
-        (self.image, self.back) = (image, back);
+        (self.image, self.strip) = (image, strip);
         self.windows = Windows::find(&self.screen);
         true
     }
@@ -275,12 +292,12 @@ impl Overlay {
             ready: self.is_ready(),
             guides: self.selection.is_none().then(|| paint::guides(self)),
             toolbar: self.toolbar().map(|toolbar| toolbar.area),
-            labels: [
-                paint::magnifier(self),
-                paint::hint(self).map(|hint| hint.1),
-                paint::badge(self).map(|badge| badge.1),
-                paint::tip(self).map(|tip| tip.1),
-            ],
+            magnifier: paint::magnifier(self),
+            labels: Labels {
+                hint: paint::hint(self),
+                badge: paint::badge(self),
+                tip: paint::tip(self),
+            },
             cursor: self.cursor,
             look: Some((
                 self.hot,
@@ -291,6 +308,11 @@ impl Overlay {
                 self.undone.is_empty(),
             )),
         }
+    }
+
+    /// The labels, as of the last `refresh`.
+    pub fn labels(&self) -> &Labels {
+        &self.shown.labels
     }
 
     /// The region that has to be drawn again because of what changed since the last time.
@@ -306,6 +328,7 @@ impl Overlay {
         }
         let new = self.view();
         let old = replace(&mut self.shown, new);
+        let new = &self.shown;
 
         let region = CreateRectRgn(0, 0, 0, 0);
         let part = CreateRectRgn(0, 0, 0, 0);
@@ -322,7 +345,7 @@ impl Overlay {
         let selection_changed = !same_option(&old.selection, &new.selection);
         if selection_changed || old.ready != new.ready {
             // What became brighter or darker...
-            let [a, b] = [old, new].map(|view| view.selection.unwrap_or(NO_AREA));
+            let [a, b] = [&old, new].map(|view| view.selection.unwrap_or(NO_AREA));
             let other = CreateRectRgn(b.left, b.top, b.right, b.bottom);
             SetRectRgn(part, a.left, a.top, a.right, a.bottom);
             CombineRgn(part, part, other, RGN_XOR);
@@ -359,15 +382,19 @@ impl Overlay {
         if moved || old.guides.is_some() != new.guides.is_some() {
             old.guides.iter().chain(&new.guides).flatten().for_each(add);
         }
-        for (index, (old, new)) in old.labels.iter().zip(&new.labels).enumerate() {
-            let changed = match index {
-                0 => moved,
-                1 => false,
-                2 => selection_changed,
-                _ => look_changed,
-            };
-            if changed || !same_option(old, new) {
-                add_both(old, new);
+        let place = |label: &Label| label.as_ref().map(|label| label.1);
+        for (old, new, changed) in [
+            (old.magnifier, new.magnifier, moved),
+            (place(&old.labels.hint), place(&new.labels.hint), false),
+            (
+                place(&old.labels.badge),
+                place(&new.labels.badge),
+                selection_changed,
+            ),
+            (place(&old.labels.tip), place(&new.labels.tip), look_changed),
+        ] {
+            if changed || !same_option(&old, &new) {
+                add_both(&old, &new);
             }
         }
         if look_changed || !same_option(&old.toolbar, &new.toolbar) {
@@ -888,8 +915,10 @@ unsafe fn copy() {
 }
 
 unsafe fn save(quick: bool) {
-    let Some(image) = export() else { return };
-    let png = output::encode(&image);
+    overlay().finish_text(true);
+    if overlay().selection.is_none() {
+        return;
+    }
     let window = overlay().window;
     let path = if quick || config().quick_save {
         config().save_path()
@@ -907,10 +936,15 @@ unsafe fn save(quick: bool) {
         *HOLD.get() = false;
         path
     };
-    if output::save(&path, &png) {
-        if config().copy_on_save {
+    let is_saved = export().is_some_and(|image| {
+        let png = output::encode(&image);
+        let is_saved = output::save(&path, &png);
+        if is_saved && config().copy_on_save {
             Copied::new(&image, &png).put_on_clipboard(window);
         }
+        is_saved
+    });
+    if is_saved {
         beep();
         toast(&text!("Saved"), &path, false);
     } else {
@@ -973,17 +1007,29 @@ unsafe fn paint_window(window: HWND) {
     let overlay = overlay();
     let parts = parts_of(region, &overlay.image.area());
     if !parts.is_empty() {
-        paint::frame(overlay, region, parts.clone());
-        for part in parts {
-            let (width, height) = (part.right - part.left, part.bottom - part.top);
-            let from = overlay.back.dc;
-            BitBlt(
-                dc, part.left, part.top, width, height, from, part.left, part.top, SRCCOPY,
-            );
-        }
+        paint::frame(overlay, &parts, &mut |_, parts| {
+            // Windows only lets through what is in the region, which is much faster than copying
+            // each part on its own.
+            let left = parts.iter().map(|part| part.left).min().unwrap_or(0);
+            let right = parts.iter().map(|part| part.right).max().unwrap_or(0);
+            let (top, bottom) = (parts[0].top, parts[parts.len() - 1].bottom);
+            let (width, height) = (right - left, bottom - top);
+            let from = overlay.strip.dc;
+            BitBlt(dc, left, top, width, height, from, left, top, SRCCOPY);
+        });
     }
     EndPaint(window, &info);
     DeleteObject(region);
+
+    // A mouse can move a thousand times per second, and no display shows that many frames. While
+    // this waits for the next one, Windows combines the moves. The pen needs all of them.
+    let is_pen = overlay
+        .live
+        .as_ref()
+        .is_some_and(|shape| shape.tool == Tool::Pen);
+    if replace(&mut *MOVED.get(), false) && !is_pen {
+        DwmFlush();
+    }
 }
 
 unsafe extern "system" fn overlay_window(
@@ -1007,6 +1053,7 @@ unsafe extern "system" fn overlay_window(
         WM_MOUSEMOVE => {
             overlay().mouse_move(point());
             overlay().redraw();
+            *MOVED.get() = true;
         }
         WM_LBUTTONDBLCLK
             if overlay().tool == Tool::Select

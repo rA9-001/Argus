@@ -3,7 +3,7 @@
 > *Argus Panoptes* (Ἄργος Πανόπτης) — the hundred-eyed watchman of Greek myth, who never
 > closed more than half his eyes at once.
 
-A screenshot tool for Windows. One 141 KB executable, no installer, no runtime, no background
+A screenshot tool for Windows. One 144 KB executable, no installer, no runtime, no background
 CPU. Press a key, drag a box, hit Enter.
 
 [![release](https://img.shields.io/github/v/release/rA9-001/Argus?sort=semver)](https://github.com/rA9-001/Argus/releases/latest)
@@ -51,7 +51,7 @@ hex colour.
 | `Esc` | Back out one step, then cancel |
 
 Annotations stay vectors until you export, so undo is exact and the saved image is never
-re-compressed. Copies land on the clipboard as PNG, `CF_DIBV5` and `CF_DIB`.
+re-compressed. Copies land on the clipboard as PNG and as a bitmap.
 
 ## Building
 
