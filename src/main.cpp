@@ -18,7 +18,7 @@ enum {
 
 enum {
     ID_REGION = 100, ID_FULL, ID_WINDOW, ID_REPEAT,
-    ID_FOLDER, ID_SETTINGS, ID_STARTUP, ID_PRTSC, ID_ABOUT, ID_EXIT
+    ID_FOLDER, ID_SETTINGS, ID_STARTUP, ID_PRTSC, ID_ADMINKEYS, ID_ABOUT, ID_EXIT
 };
 
 // What a click on the current balloon should do.
@@ -33,6 +33,7 @@ UINT           g_taskbarCreated = 0;
 UINT           g_msgRequest     = 0;         // cross-instance request broadcast
 int            g_balloonAction  = BALLOON_FOLDER;
 std::wstring   g_hotkeyProblems;
+bool           g_keysRequested  = false;     // the user just turned the key helper on
 
 // ---------------------------------------------------------------------------
 //  Windows 11 routes PrintScreen to the Snipping Tool inside the input stack,
@@ -165,8 +166,15 @@ void SyncStartup() {
 // ---------------------------------------------------------------------------
 struct HotkeySpec { int id; const std::wstring* text; const wchar_t* label; };
 
-void RegisterHotkeys() {
+// Returns whether the elevated key helper holds the hotkeys.  A hotkey can
+// have only one owner, so ours are released before the helper claims them.
+bool RegisterHotkeys() {
     g_hotkeyProblems.clear();
+    for (int id = HK_REGION; id <= HK_REPEAT; ++id) UnregisterHotKey(g_tray, id);
+    HWND helper = KeyHelperAttach(g_tray);
+    if (g_trace) TraceLine(helper ? L"keys  held by the elevated helper"
+                                  : L"keys  held by Argus itself");
+
     const HotkeySpec specs[] = {
         { HK_REGION, &g_cfg.hotkeyRegion, L"Capture region" },
         { HK_FULL,   &g_cfg.hotkeyFull,   L"Capture screen" },
@@ -175,17 +183,33 @@ void RegisterHotkeys() {
     };
 
     for (const HotkeySpec& s : specs) {
-        UnregisterHotKey(g_tray, s.id);
         if (s.text->empty()) continue;
 
         UINT mods = 0, vk = 0;
         bool ok = ParseHotkey(*s.text, mods, vk);
-        if (ok) ok = RegisterHotKey(g_tray, s.id, mods, vk) != 0;
+        if (ok) ok = (helper && KeyHelperSet(helper, s.id, mods, vk)) ||
+                     RegisterHotKey(g_tray, s.id, mods, vk) != 0;
         if (!ok) {
             if (!g_hotkeyProblems.empty()) g_hotkeyProblems += L"\n";
             g_hotkeyProblems += std::wstring(s.label) + L"  (" + *s.text + L")";
         }
     }
+    return helper != nullptr;
+}
+
+// Turning the key helper on or off needs administrator rights, so an elevated
+// copy of Argus does it.  WM_KEYS_READY / WM_KEYS_GONE report the outcome.
+void ToggleKeyHelper() {
+    const bool         on  = !KeyHelperInstalled();
+    const std::wstring exe = ExePath();
+    SHELLEXECUTEINFOW  ei{};
+    ei.cbSize       = sizeof(ei);
+    ei.hwnd         = g_tray;
+    ei.lpVerb       = L"runas";
+    ei.lpFile       = exe.c_str();
+    ei.lpParameters = on ? L"--install-keys" : L"--remove-keys";
+    ei.nShow        = SW_SHOWNORMAL;
+    g_keysRequested = ShellExecuteExW(&ei) && on;
 }
 
 void ShowAbout() {
@@ -257,6 +281,9 @@ void ShowTrayMenu() {
     if (AnyHotkeyUsesPrintScreen())
         AppendMenuW(m, MF_STRING | (SnippingOwnsPrintScreen() ? 0 : MF_CHECKED),
                     ID_PRTSC, L"Give the PrintScreen key to Argus");
+    if (KeyHelperPossible())
+        AppendMenuW(m, MF_STRING | (KeyHelperInstalled() ? MF_CHECKED : 0),
+                    ID_ADMINKEYS, L"Work in administrator windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     item(ID_ABOUT, L"Shortcuts\u2026");
     item(ID_EXIT,  L"Exit " APP_NAME);
@@ -298,6 +325,7 @@ void OnCommand(UINT id) {
         break;
     }
 
+    case ID_ADMINKEYS: ToggleKeyHelper();           break;
     case ID_ABOUT:   ShowAbout();                   break;
     case ID_EXIT:    DestroyWindow(g_tray);         break;
     default: break;
@@ -424,6 +452,16 @@ LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND:
         OnCommand(LOWORD(wp));
+        return 0;
+
+    case WM_KEYS_READY:
+        if (RegisterHotkeys() && g_keysRequested)
+            Toast(APP_NAME, L"The hotkeys now work in administrator windows too.", false);
+        g_keysRequested = false;
+        return 0;
+
+    case WM_KEYS_GONE:                           // take the keys back
+        RegisterHotkeys();
         return 0;
 
     case WM_DESTROY:
@@ -667,6 +705,16 @@ bool HasArg(const wchar_t* needle) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g_inst = hInst;
 
+    // --- key helper roles: separate processes, not a second Argus ----------
+    if (HasArg(L"--keys")) return KeyHelperRun(hInst);
+    const bool installKeys = HasArg(L"--install-keys");
+    if (installKeys || HasArg(L"--remove-keys")) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        const int rc = installKeys ? KeyHelperInstall() : KeyHelperRemove();
+        CoUninitialize();
+        return rc;
+    }
+
     // --- single instance ---------------------------------------------------
     HANDLE mutex = CreateMutexW(nullptr, TRUE, MUTEX_NAME);
     bool alreadyRunning = (GetLastError() == ERROR_ALREADY_EXISTS);
@@ -734,7 +782,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     AddTrayIcon();
-    RegisterHotkeys();
+    if (!RegisterHotkeys() && KeyHelperInstalled()) KeyHelperStart();
 
     if (!g_hotkeyProblems.empty()) {
         Toast(L"Hotkey unavailable",

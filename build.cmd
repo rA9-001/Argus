@@ -36,7 +36,7 @@ if not exist build mkdir build
 
 rem --- flags --------------------------------------------------------
 set "CFLAGS=/nologo /utf-8 /std:c++20 /W4 /WX /permissive- /EHsc /GR- /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fobuild\ /Fdbuild\"
-set "LFLAGS=/link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib msimg32.lib gdiplus.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib windowscodecs.lib comdlg32.lib dwmapi.lib advapi32.lib"
+set "LFLAGS=/link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib msimg32.lib gdiplus.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib windowscodecs.lib comdlg32.lib dwmapi.lib advapi32.lib taskschd.lib"
 
 if /i "%~1"=="debug" (
     set "CFLAGS=%CFLAGS% /Od /Zi /MTd /DDEBUG"

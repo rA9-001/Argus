@@ -67,6 +67,31 @@ restarts itself to apply the change — re-registering in place is not enough. H
 back is not symmetric: Windows arms its handler at sign-in, so it reclaims PrintScreen only
 after you next sign in.
 
+## Administrator windows
+
+Windows does not deliver input to a process of lower integrity than the foreground window. While
+a program running as administrator is in front, an ordinary Argus receives nothing: registered
+hotkeys, low-level hooks, raw input and `GetAsyncKeyState` were all measured, and all stay
+silent. The key seems dead in that program and comes back after a click on the taskbar.
+
+**Tray icon → Work in administrator windows** turns on a helper, after one UAC prompt:
+
+- `argus.exe` is copied to `C:\Program Files\Argus`, and a scheduled task named *Argus key
+  helper* is created that runs the copy with `--keys` and administrator rights. The task has no
+  trigger; Argus starts it, without a prompt, whenever Argus itself starts.
+- The helper owns the hotkeys and passes each press to the normal instance. It has no other
+  function, and refuses keys that are part of ordinary typing. Capturing, saving and everything
+  else stays in the normal, unelevated process.
+- When Argus exits, the helper follows within five seconds. If the helper dies, Argus takes the
+  hotkeys back.
+
+The copy lives in Program Files because anything able to overwrite an exe that starts elevated
+gains administrator rights, and Argus itself may sit in any folder. Updating Argus does not
+require updating the copy. Choosing the menu item again removes the task and the copy.
+
+The item is hidden where it cannot help: on a standard account, with UAC off, or when Argus
+already runs as administrator.
+
 ## Settings
 
 `%APPDATA%\Argus\argus.ini`, created and commented on first run. Tray icon → **Edit settings…**
@@ -97,6 +122,7 @@ src\overlay.cpp  overlay window, input, damage tracking, commands
 src\paint.cpp    dimming, annotations, toolbar, magnifier, export rendering
 src\output.cpp   PNG encoding (WIC), clipboard, save dialog
 src\util.cpp     paths, INI settings, hotkey parsing
+src\keys.cpp     elevated helper that keeps the hotkeys alive over administrator windows
 res\             icon, manifest, version resource
 ```
 
@@ -113,6 +139,8 @@ auto-update, telemetry. Each of those is what turns a screenshot tool into a bac
 
 - Exclusive-fullscreen games and DRM-protected windows can capture as black. That is a GDI
   limitation; capturing them would require the Desktop Duplication API and a Direct3D device.
+- The UAC prompt and the lock screen are on a separate desktop that no hotkey reaches. A game can
+  also ask Windows to suspend hotkeys while it has the focus (`RIDEV_NOHOTKEYS`).
 - The text tool takes direct keystrokes and does not support IME composition, so it is not
   usable for Chinese, Japanese or Korean input.
 - On a mixed-DPI multi-monitor setup, toolbar and badge *sizing* follows the monitor under the

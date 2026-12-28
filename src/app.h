@@ -115,6 +115,21 @@ void  OverlayAbandon();       // tear down a stale overlay
 void  OverlayShutdown();
 
 // ---------------------------------------------------------------------------
+//  Key helper: keeps the hotkeys alive over administrator windows (keys.cpp)
+// ---------------------------------------------------------------------------
+constexpr UINT WM_KEYS_READY = WM_APP + 22;   // to the tray window: helper is up
+constexpr UINT WM_KEYS_GONE  = WM_APP + 23;   // to the tray window: helper has exited
+
+int   KeyHelperRun(HINSTANCE inst);           // --keys, started by the scheduled task
+int   KeyHelperInstall();                     // --install-keys, elevated
+int   KeyHelperRemove();                      // --remove-keys, elevated
+bool  KeyHelperPossible();
+bool  KeyHelperInstalled();
+bool  KeyHelperStart();
+HWND  KeyHelperAttach(HWND tray);             // null when no helper is running
+bool  KeyHelperSet(HWND helper, int id, UINT mods, UINT vk);
+
+// ---------------------------------------------------------------------------
 //  Small helpers
 // ---------------------------------------------------------------------------
 bool        ForceForeground(HWND hwnd);
