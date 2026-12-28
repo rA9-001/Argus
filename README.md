@@ -3,7 +3,7 @@
 > *Argus Panoptes* (Ἄργος Πανόπτης) — the hundred-eyed watchman of Greek myth, who never
 > closed more than half his eyes at once.
 
-A screenshot tool for Windows. One 312 KB executable, no installer, no runtime, no background
+A screenshot tool for Windows. One 331 KB executable, no installer, no runtime, no background
 CPU. Press a key, drag a box, hit Enter.
 
 [![release](https://img.shields.io/github/v/release/rA9-001/Argus?sort=semver)](https://github.com/rA9-001/Argus/releases/latest)
@@ -30,6 +30,10 @@ it yourself.
 
 On Windows 11 the PrintScreen key opens the Snipping Tool by default. Argus detects that and
 offers to take the key over from the tray menu.
+
+If the keys do nothing while certain programs are in front, those programs run as administrator
+and Windows hides the keyboard from Argus. Tray icon → **Work in administrator windows** fixes
+that, after one UAC prompt ([how](docs/internals.md#administrator-windows)).
 
 ## While capturing
 
