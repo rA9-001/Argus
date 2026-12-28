@@ -61,36 +61,40 @@ function New-Glyph([int]$S) {
 }
 
 # ---- pack into .ico -------------------------------------------------
-$sizes   = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
+# Large frames are PNG, without the chunks that only describe it.  The small
+# ones are plain pixels:  for a PNG in the tray, Windows would load its image
+# codecs into Argus.
+$sizes   = @(16, 20, 24, 32, 40, 48, 64, 256)
 $entries = @()
 foreach ($s in $sizes) {
     $bmp = New-Glyph $s
-    if ($s -ge 128) {                                    # PNG-compressed entry
-        $ms = New-Object System.IO.MemoryStream
-        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        $data = $ms.ToArray(); $ms.Dispose()
-    } else {                                             # classic BGRA DIB entry
-        $rowXor = $s * 4
-        $rowAnd = [int]([Math]::Floor(($s + 31) / 32)) * 4
-        $data = New-Object byte[] (40 + $rowXor*$s + $rowAnd*$s)
-        $bw = New-Object System.IO.BinaryWriter (New-Object System.IO.MemoryStream($data, $true))
-        $bw.Write([uint32]40); $bw.Write([int32]$s); $bw.Write([int32]($s*2))
-        $bw.Write([uint16]1);  $bw.Write([uint16]32);  $bw.Write([uint32]0)
-        $bw.Write([uint32]($rowXor*$s)); $bw.Write([int32]0); $bw.Write([int32]0)
-        $bw.Write([uint32]0); $bw.Write([uint32]0)
-        $bd = $bmp.LockBits((New-Object System.Drawing.Rectangle(0,0,$s,$s)),
-                            'ReadOnly', 'Format32bppArgb')
-        $row = New-Object byte[] $rowXor
+    if ($s -le 32) {
+        $mask = [int][Math]::Floor(($s + 31) / 32) * 4 * $s
+        $data = New-Object System.IO.MemoryStream
+        $bw   = New-Object System.IO.BinaryWriter($data)
+        $bw.Write([uint32]40); $bw.Write([int32]$s); $bw.Write([int32]($s * 2))
+        $bw.Write([uint16]1);  $bw.Write([uint16]32)
+        $bw.Write((New-Object byte[] 24))
         for ($y = $s - 1; $y -ge 0; $y--) {              # bottom-up
-            [System.Runtime.InteropServices.Marshal]::Copy(
-                [IntPtr]::Add($bd.Scan0, $y * $bd.Stride), $row, 0, $rowXor)
-            $bw.Write($row, 0, $rowXor)
+            for ($x = 0; $x -lt $s; $x++) { $bw.Write([int32]$bmp.GetPixel($x, $y).ToArgb()) }
         }
-        $bmp.UnlockBits($bd)
-        $bw.Flush()
+        $bw.Write((New-Object byte[] $mask))
+        $bw.Flush(); $bmp.Dispose()
+        $entries += ,@($s, $data.ToArray())
+        continue
     }
-    $entries += ,@($s, $data)
-    $bmp.Dispose()
+    $ms = New-Object System.IO.MemoryStream
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $png = $ms.ToArray(); $ms.Dispose(); $bmp.Dispose()
+
+    $data = New-Object System.IO.MemoryStream
+    $data.Write($png, 0, 8)
+    for ($at = 8; $at -lt $png.Length; $at += $length) {
+        $length = 12 + (([int]$png[$at + 2] -shl 8) -bor $png[$at + 3])
+        $name = [System.Text.Encoding]::ASCII.GetString($png, $at + 4, 4)
+        if ($name -in 'IHDR', 'IDAT', 'IEND') { $data.Write($png, $at, $length) }
+    }
+    $entries += ,@($s, $data.ToArray())
 }
 
 $out = New-Object System.IO.MemoryStream
@@ -98,9 +102,8 @@ $w   = New-Object System.IO.BinaryWriter($out)
 $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$entries.Count)
 $offset = 6 + 16 * $entries.Count
 foreach ($e in $entries) {
-    $s = $e[0]; $d = $e[1]
-    $w.Write([byte]$(if ($s -ge 256) { 0 } else { $s }))
-    $w.Write([byte]$(if ($s -ge 256) { 0 } else { $s }))
+    $s = $e[0] % 256; $d = $e[1]                         # 0 stands for 256
+    $w.Write([byte]$s); $w.Write([byte]$s)
     $w.Write([byte]0); $w.Write([byte]0)
     $w.Write([uint16]1); $w.Write([uint16]32)
     $w.Write([uint32]$d.Length); $w.Write([uint32]$offset)
@@ -109,5 +112,4 @@ foreach ($e in $entries) {
 foreach ($e in $entries) { $w.Write($e[1]) }
 $w.Flush()
 [System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'app.ico'), $out.ToArray())
-$out.Dispose()
-Write-Host "app.ico written ($((Get-Item (Join-Path $PSScriptRoot 'app.ico')).Length) bytes)"
+Write-Host "app.ico written ($($out.Length) bytes)"

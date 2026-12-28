@@ -3,7 +3,7 @@
 > *Argus Panoptes* (Ἄργος Πανόπτης) — the hundred-eyed watchman of Greek myth, who never
 > closed more than half his eyes at once.
 
-A screenshot tool for Windows. One 331 KB executable, no installer, no runtime, no background
+A screenshot tool for Windows. One 141 KB executable, no installer, no runtime, no background
 CPU. Press a key, drag a box, hit Enter.
 
 [![release](https://img.shields.io/github/v/release/rA9-001/Argus?sort=semver)](https://github.com/rA9-001/Argus/releases/latest)
@@ -55,17 +55,19 @@ re-compressed. Copies land on the clipboard as PNG, `CF_DIBV5` and `CF_DIB`.
 
 ## Building
 
-Needs Visual Studio with the **Desktop development with C++** workload.
+Needs [Rust](https://rustup.rs) with its default toolchain for Windows (MSVC).
 
 ```
-build.cmd            release  ->  build\argus.exe
-build.cmd debug      unoptimised, with symbols
-build.cmd clean
+cargo build --release      ->  target\release\argus.exe
+cargo test
 ```
+
+A debug build (`cargo run`) uses other names and settings, so it runs next to an installed Argus
+without getting in its way.
 
 ## Docs
 
-[How it works](docs/internals.md) — latency budget, rendering, settings, command line, limitations.
+[How it works](docs/internals.md) — speed, memory, rendering, settings, command line, limitations.
 
 ## License
 

@@ -3,54 +3,66 @@
 ## Speed
 
 `argus.exe --trace` writes a breakdown of the real hotkey-to-visible path into `%TEMP%` as
-`argus-trace.txt`. On a 3840×1080 two-monitor desktop:
+`argus-trace.txt`. On a 3840×1080 two-monitor desktop, median of 63 captures:
+
+| Step | Argus 2 | Argus 1 (C++) |
+| --- | --- | --- |
+| Capture the whole desktop, find windows | 37.5 ms | 37.5 ms |
+| Create the overlay window | 1.4 ms | 1.4 ms |
+| Show it and bring it to the front | 6.2 ms | 6.1 ms |
+| First paint | 7.4 ms | 10.8 ms |
+| **Press to visible** | **52 ms** | **57 ms** |
+
+The capture dominates, and it is almost entirely waiting for the graphics card to hand over the
+screen. Several threads, one blit per monitor, a device-dependent destination and touching the
+memory beforehand were all measured, and none was faster. Getting past that number means leaving
+GDI for the Desktop Duplication API.
+
+What comes after is where the rewrite gains. `argus.exe --bench` times it without touching the
+screen or the clipboard:
 
 | Step | Time |
 | --- | --- |
-| Capture the whole desktop | 30 ms |
-| Find window snap targets | 0.1 ms |
-| Create the overlay window | 1 ms |
-| Show it | 5 ms |
-| First paint | 9 ms |
-| **Press to visible** | **~46 ms** |
+| Draw a mouse move | 0.5 ms |
+| Encode 1920×1080 as PNG, a screenshot of a text editor | 5 ms (WIC: 27 ms) |
+| Encode 1920×1080 as PNG, a photo | 17 ms (WIC: 105 ms) |
 
-The capture dominates, and it is almost entirely GPU-to-RAM readback: about 170 Mpx/s,
-against roughly 1 Gpx/s for the same blit between two memory bitmaps. Neither a
-device-dependent destination nor per-monitor device contexts moved it — both were measured,
-and both came out slightly slower. Getting past that number means leaving GDI for the
-Desktop Duplication API.
+The PNG files are also about 12% smaller than those from WIC.
 
-The first paint used to cost 26 ms, because the base layer was assembled in three passes over
-the frame: copy the capture into the back buffer, then read-modify-write the whole thing with
-`AlphaBlend` to dim it. It is now a single pass that reads the capture and writes the dimmed
-result straight into the back buffer, with the blend reduced to three table lookups per pixel.
-Composing directly into the window DC was tried too, and was both slower and far less
-consistent — every operation then goes through the compositor's surface.
+## Memory
 
-Encode and clipboard costs land after you press Enter, so they never sit between you and the
-selection.
+Windows leaves a copy of the whole screen mapped into every process that ever read it: 16 MB on
+the desktop above, for as long as the process runs. When nothing was captured for 30 seconds,
+Argus tells Windows that it needs none of its memory for now. The working set in the tray is then
+below 1 MB. The next capture is about 5 ms slower, which is why it does not happen right away.
 
 ## Design
 
+- **No standard library, no C runtime.** The program is `no_std` and calls Windows directly. The
+  few functions the compiler itself needs, such as `memcpy`, come from `ntdll.dll`.
 - **One frozen frame.** The desktop is captured into a top-down 32bpp DIB up front. Everything
   after that paints from that copy, so no application below ever has to redraw and the image
   can't change under you mid-selection.
-- **Damage-tracked repaints.** Moving the mouse invalidates the magnifier, two 1px crosshair
-  strips, and the XOR of the old and new selection rectangles — not the screen. That is what
-  keeps dragging smooth at 4K.
-- **Text is drawn with GDI, not GDI+.** GDI+ lays glyphs out in float space with grayscale
-  coverage, which reads soft next to native Windows UI. Chrome goes through GDI with ClearType
-  so stems are hinted onto the pixel grid; image content — the text tool and the step numbers —
-  uses grayscale instead, because subpixel colour fringes are wrong in a file that gets scaled
-  or viewed on another display.
-- **Vector annotations.** Shapes are stored as geometry and re-rendered each frame with GDI+
-  anti-aliasing. Undo is a pop; export is lossless.
+- **Only what changed is repainted.** Before and after every event, the overlay describes what it
+  shows. The difference between the two is a list of small rectangles: the crosshair, the
+  magnifier, the edge of the selection. Only those are drawn again and copied to the screen, never
+  the rectangle around all of them. A test plays thousands of random events and compares every
+  frame with a complete repaint.
+- **Shapes are distance functions.** Every line, box, ellipse and arrow is a function that tells
+  how far a pixel is from its edge, which directly gives the smooth edge. That replaces GDI+.
+- **Text is drawn with GDI**, so it looks like the rest of Windows. The toolbar uses ClearType;
+  the text tool and the step numbers use grayscale, because subpixel colour fringes are wrong in a
+  file that gets scaled or viewed on another display.
+- **The PNG encoder uses all cores.** The image is cut into strips that are filtered and
+  compressed independently, each with the end of the strip above as its dictionary, and joined
+  into one ordinary PNG stream. The file for the clipboard and the one on the disk is the same,
+  and is made once.
+- **Vector annotations.** Shapes are stored as geometry and rendered again for every frame. Undo
+  is a pop; export is lossless.
 - **Export re-renders from the pristine capture**, so dimming, handles, the toolbar and the
   magnifier can never leak into the saved image.
 - **Per-monitor-v2 DPI aware.** Coordinates are physical pixels throughout, so a selection can
   span monitors and still be pixel-exact.
-- GDI does the compositing (plain blits, which are fast); GDI+ is used only for the
-  anti-aliased chrome and annotations, over the small area they cover.
 
 ## Windows 11 takes PrintScreen for itself
 
@@ -115,20 +127,27 @@ A second launch hands its request to the instance already running, so you can bi
 ## Layout
 
 ```
-src\app.h        shared types, settings, and the public surface of each module
-src\main.cpp     tray icon, global hotkeys, single-instance, entry point
-src\capture.cpp  screen capture, window/pane snap-target discovery
-src\overlay.cpp  overlay window, input, damage tracking, commands
-src\paint.cpp    dimming, annotations, toolbar, magnifier, export rendering
-src\output.cpp   PNG encoding (WIC), clipboard, save dialog
-src\util.cpp     paths, INI settings, hotkey parsing
-src\keys.cpp     elevated helper that keeps the hotkeys alive over administrator windows
-res\             icon, manifest, version resource
+src\main.rs      entry point, command line, single instance
+src\tray.rs      tray icon and menu, global hotkeys, starting with Windows
+src\config.rs    settings, hotkey parsing, file names
+src\capture.rs   screen capture, windows and panes to snap to
+src\overlay.rs   overlay window, input, what has to be repainted, commands
+src\paint.rs     dimming, annotations, toolbar, magnifier, export
+src\raster.rs    shapes with smooth edges, blending
+src\png.rs       PNG encoder
+src\output.rs    clipboard, save dialog, files
+src\keys.rs      elevated helper that keeps the hotkeys alive over administrator windows
+src\threads.rs   spreads work over all cores
+src\text.rs      UTF-16 strings and formatting
+src\diagnose.rs  --trace and --bench
+src\runtime.rs   allocator, panic handler and what else a runtime would bring
+src\*tests.rs    tests
+res\             icon and manifest
 ```
 
-Warnings are errors (`/W4 /WX`). The CRT is linked statically so the output has no
-redistributable dependency. `res\make_icon.ps1` regenerates `res\app.ico`; the generated icon
-is committed, so a normal build does not need PowerShell.
+The only dependency of the program is `windows-sys`, the declarations of the Windows API.
+`res\make_icon.ps1` regenerates `res\app.ico`; the generated icon is committed, so a normal build
+does not need PowerShell. Pushing a version tag builds and publishes the release.
 
 ## Deliberately not included
 
@@ -143,6 +162,3 @@ auto-update, telemetry. Each of those is what turns a screenshot tool into a bac
   also ask Windows to suspend hotkeys while it has the focus (`RIDEV_NOHOTKEYS`).
 - The text tool takes direct keystrokes and does not support IME composition, so it is not
   usable for Chinese, Japanese or Korean input.
-- On a mixed-DPI multi-monitor setup, toolbar and badge *sizing* follows the monitor under the
-  cursor while their *placement* follows the selection, so a toolbar for a selection on another
-  monitor can be slightly off-size.
