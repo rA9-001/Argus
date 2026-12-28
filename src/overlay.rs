@@ -1066,7 +1066,8 @@ unsafe extern "system" fn overlay_window(
             overlay.redraw_edited();
             overlay.redraw();
         }
-        WM_TIMER if wide == LOST_TIMER => {
+        // Not while the save dialog is open: it belongs to this window and would go down with it.
+        WM_TIMER if wide == LOST_TIMER && !*HOLD.get() => {
             KillTimer(window, LOST_TIMER);
             // It never came to the front, so `WM_ACTIVATEAPP` will never close it. One last
             // try, then it gets out of the way.
