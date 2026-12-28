@@ -1,4 +1,4 @@
-//! Writes PNG files, on all cores.
+//! Writes PNG files, on several cores.
 //!
 //! The image is cut into strips of rows. Every strip is filtered and compressed on its own, with
 //! the end of the strip above as its dictionary, and becomes one `IDAT` chunk. Each compressed

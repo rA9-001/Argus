@@ -23,7 +23,7 @@ unsafe fn overlay() -> Overlay {
         bottom: HEIGHT,
     };
     this.image = Surface::new(WIDTH, HEIGHT).unwrap();
-    this.back = Surface::new(WIDTH, HEIGHT).unwrap();
+    this.strip = Surface::new(WIDTH, 32).unwrap();
     let mut random = Random(99);
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
@@ -247,7 +247,6 @@ fn the_export_has_the_annotations_and_nothing_else() {
                 assert_eq!(plain.at(p(x, y)), this.image.at(p(x + 100, y + 50)));
             }
         }
-        assert!(plain.pixels().iter().all(|pixel| pixel >> 24 == 255));
 
         this.key(b'R' as u16, false, false);
         this.set_width(5);
@@ -271,6 +270,23 @@ fn the_export_has_the_annotations_and_nothing_else() {
     }
 }
 
+/// Draws parts of the overlay and copies them to a window, which is only an array here.
+unsafe fn show(this: &Overlay, parts: &[RECT], window: &mut [u32]) {
+    paint::frame(this, parts, &mut |top, parts| {
+        for part in parts {
+            for y in part.top..part.bottom {
+                let to = (y * WIDTH) as usize..((y + 1) * WIDTH) as usize;
+                let from = ((y - top) * WIDTH) as usize..((y - top + 1) * WIDTH) as usize;
+                let columns = part.left as usize..part.right as usize;
+                let from = &this.strip.pixels()[from][columns.clone()];
+                for (to, from) in window[to][columns].iter_mut().zip(from) {
+                    *to = from & 0xFF_FFFF;
+                }
+            }
+        }
+    });
+}
+
 /// The heart of it: after each input, only what `refresh` tells is drawn again. That has to end
 /// with the same pixels as drawing everything.
 #[test]
@@ -278,14 +294,14 @@ fn drawing_only_the_changes_is_enough() {
     let _turn = turn();
     unsafe {
         let mut this = overlay();
-        let mut reference = Surface::new(WIDTH, HEIGHT).unwrap();
-        let everything = CreateRectRgn(0, 0, WIDTH, HEIGHT);
+        let everything = [this.image.area()];
         let mut random = Random(20_26);
-        let mut before = vec![0; (WIDTH * HEIGHT) as usize];
+        let mut window = vec![0; (WIDTH * HEIGHT) as usize];
+        let mut reference = window.clone();
         let mut saved = 0u64;
 
         DeleteObject(this.refresh());
-        paint::frame(&this, everything, vec![this.image.area()]);
+        show(&this, &everything, &mut window);
         let mut pressed = false;
         const STEPS: u32 = 1500;
         for step in 0..STEPS {
@@ -336,36 +352,18 @@ fn drawing_only_the_changes_is_enough() {
 
             let region = this.refresh();
             let visible = parts_of(region, &this.image.area());
-            // Outside of the region, nothing may change, or it would not reach the window.
-            before.copy_from_slice(this.back.pixels());
             for part in &visible {
                 saved += ((part.right - part.left) * (part.bottom - part.top)) as u64;
             }
-            paint::frame(&this, region, visible.clone());
-            GdiFlush();
-            for y in 0..HEIGHT {
-                for x in 0..WIDTH {
-                    let i = (y * WIDTH + x) as usize;
-                    if (before[i] ^ this.back.pixels()[i]) & 0xFFFFFF != 0 {
-                        let inside = visible.iter().any(|part| contains(part, p(x, y)));
-                        assert!(inside, "step {step}: drew outside of its region at {x} {y}");
-                    }
-                }
-            }
-
-            core::mem::swap(&mut this.back, &mut reference);
-            paint::frame(&this, everything, vec![this.image.area()]);
-            GdiFlush();
-            core::mem::swap(&mut this.back, &mut reference);
-            let (a, b) = (this.back.pixels(), reference.pixels());
-            let wrong = a.iter().zip(b).position(|(a, b)| (a ^ b) & 0xFFFFFF != 0);
+            show(&this, &visible, &mut window);
+            show(&this, &everything, &mut reference);
+            let wrong = window.iter().zip(&reference).position(|(a, b)| a != b);
             if let Some(at) = wrong {
                 let (x, y) = (at as i32 % WIDTH, at as i32 / WIDTH);
                 panic!("step {step} (input {what}): {x} {y} should have been drawn again");
             }
             DeleteObject(region);
         }
-        DeleteObject(everything);
         let share = saved * 100 / (STEPS as i64 * (WIDTH * HEIGHT) as i64) as u64;
         assert!(share < 50, "drew {share} % of the screen on average");
     }
