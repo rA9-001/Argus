@@ -1,7 +1,2 @@
-build/
-.vs/
-*.obj
-*.pdb
-*.ilk
-*.res
+/target
 *.exe
