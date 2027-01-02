@@ -1,6 +1,6 @@
 [package]
 name = "argus"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 description = "A fast, lightweight screenshot tool for Windows."
 repository = "https://github.com/rA9-001/Argus"
