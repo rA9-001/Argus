@@ -172,7 +172,7 @@ res\             icon and manifest
 ```
 
 The only dependency of the program is `windows-sys`, the declarations of the Windows API.
-`res\make_icon.ps1` regenerates `res\app.ico`; the generated icon is committed, so a normal build
+`res\make_icon.ps1` draws `res\app.ico` from `res\argus.svg`; the generated icon is committed, so a normal build
 does not need PowerShell. Pushing a version tag builds and publishes the release.
 
 ## Deliberately not included

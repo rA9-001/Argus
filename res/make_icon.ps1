@@ -1,115 +1,111 @@
-# Generates res/app.ico  -  run once; the .ico is checked in.
-Add-Type -AssemblyName System.Drawing
+# Draws res/app.ico from argus.svg: an eye inside a selection.
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing, PresentationCore
 
-function New-Glyph([int]$S) {
-    $bmp = New-Object System.Drawing.Bitmap($S, $S, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g   = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode     = 'AntiAlias'
-    $g.InterpolationMode = 'HighQualityBicubic'
-    $g.Clear([System.Drawing.Color]::Transparent)
-
-    # rounded body
-    $pad = [Math]::Max(0.0, $S * 0.02)
-    $r   = [double]($S * 0.235)
-    $x0 = $pad; $y0 = $pad; $x1 = $S - $pad; $y1 = $S - $pad
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $d = $r * 2
-    $path.AddArc($x0, $y0, $d, $d, 180, 90)
-    $path.AddArc($x1 - $d, $y0, $d, $d, 270, 90)
-    $path.AddArc($x1 - $d, $y1 - $d, $d, $d, 0, 90)
-    $path.AddArc($x0, $y1 - $d, $d, $d, 90, 90)
-    $path.CloseFigure()
-
-    $c1 = [System.Drawing.Color]::FromArgb(255, 44, 47, 54)
-    $c2 = [System.Drawing.Color]::FromArgb(255, 20, 21, 25)
-    $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-            (New-Object System.Drawing.PointF(0, 0)),
-            (New-Object System.Drawing.PointF(0, [float]$S)), $c1, $c2)
-    $g.FillPath($br, $path)
-
-    # hairline highlight on the top edge
-    if ($S -ge 32) {
-        $pen = New-Object System.Drawing.Pen(
-            [System.Drawing.Color]::FromArgb(46, 255, 255, 255), [float]([Math]::Max(1.0, $S * 0.012)))
-        $g.DrawPath($pen, $path); $pen.Dispose()
+# Each path of the drawing is the closed outline of one straight stroke. The id of its group
+# says at which sizes the strokes are shown: small icons leave out the fine lines.
+$strokes = foreach ($group in ([xml](Get-Content "$PSScriptRoot\argus.svg" -Raw)).svg.g) {
+    foreach ($path in $group.path) {
+        $points = [Drawing.PointF[]]@($path.d.Trim('M', 'Z') -split 'L' | ForEach-Object {
+            $x, $y = [float[]](-split $_)
+            New-Object Drawing.PointF $x, $y
+        })
+        [pscustomobject]@{ Group = $group.id; Points = $points }
     }
-
-    # crop brackets
-    $t   = [Math]::Max(1.0, $S * 0.072)          # stroke
-    $m   = $S * 0.235                            # margin from edge
-    $len = $S * 0.150                            # arm length
-    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, [float]$t)
-    $pen.StartCap = 'Round'; $pen.EndCap = 'Round'; $pen.LineJoin = 'Round'
-    $lo = $m; $hi = $S - $m
-    foreach ($c in @(@($lo,$lo,1,1), @($hi,$lo,-1,1), @($lo,$hi,1,-1), @($hi,$hi,-1,-1))) {
-        $cx = $c[0]; $cy = $c[1]; $sx = $c[2]; $sy = $c[3]
-        $pts = @(
-            (New-Object System.Drawing.PointF([float]($cx),           [float]($cy + $sy*$len))),
-            (New-Object System.Drawing.PointF([float]($cx),           [float]($cy))),
-            (New-Object System.Drawing.PointF([float]($cx + $sx*$len),[float]($cy)))
-        )
-        $g.DrawLines($pen, $pts)
-    }
-
-    # accent dot
-    $ds = $S * 0.160
-    $ab = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 76, 141, 255))
-    $g.FillEllipse($ab, [float](($S - $ds)/2), [float](($S - $ds)/2), [float]$ds, [float]$ds)
-
-    $ab.Dispose(); $pen.Dispose(); $br.Dispose(); $path.Dispose(); $g.Dispose()
-    return $bmp
 }
 
-# ---- pack into .ico -------------------------------------------------
-# Large frames are PNG, without the chunks that only describe it.  The small
-# ones are plain pixels:  for a PNG in the tray, Windows would load its image
-# codecs into Argus.
-$sizes   = @(16, 20, 24, 32, 40, 48, 64, 256)
-$entries = @()
-foreach ($s in $sizes) {
-    $bmp = New-Glyph $s
-    if ($s -le 32) {
-        $mask = [int][Math]::Floor(($s + 31) / 32) * 4 * $s
-        $data = New-Object System.IO.MemoryStream
-        $bw   = New-Object System.IO.BinaryWriter($data)
-        $bw.Write([uint32]40); $bw.Write([int32]$s); $bw.Write([int32]($s * 2))
-        $bw.Write([uint16]1);  $bw.Write([uint16]32)
-        $bw.Write((New-Object byte[] 24))
-        for ($y = $s - 1; $y -ge 0; $y--) {              # bottom-up
-            for ($x = 0; $x -lt $s; $x++) { $bw.Write([int32]$bmp.GetPixel($x, $y).ToArgb()) }
-        }
-        $bw.Write((New-Object byte[] $mask))
-        $bw.Flush(); $bmp.Dispose()
-        $entries += ,@($s, $data.ToArray())
+$palette = New-Object Windows.Media.Imaging.BitmapPalette (, [Windows.Media.Color[]]@(
+    foreach ($i in 0..7) { [Windows.Media.Color]::FromArgb($i * 255 / 7, 23, 24, 29) }
+    foreach ($i in 1..8) { [Windows.Media.Color]::FromRgb(23 + 29 * $i, 24 + 28.875 * $i, 29 + 28.25 * $i) }
+))
+
+$images = foreach ($size in 16, 20, 24, 32, 40, 48, 64, 256) {
+    $bitmap = New-Object Drawing.Bitmap $size, $size
+    $g = [Drawing.Graphics]::FromImage($bitmap)
+    $g.SmoothingMode = 'AntiAlias'
+    $g.PixelOffsetMode = 'HighQuality'
+
+    # A dark tile, so that the drawing stands out on every background.
+    $corner = 0.4 * $size
+    $edge = $size - $corner
+    $tile = New-Object Drawing.Drawing2D.GraphicsPath
+    $tile.AddArc(0, 0, $corner, $corner, 180, 90)
+    $tile.AddArc($edge, 0, $corner, $corner, 270, 90)
+    $tile.AddArc($edge, $edge, $corner, $corner, 0, 90)
+    $tile.AddArc(0, $edge, $corner, $corner, 90, 90)
+    $tile.CloseFigure()
+    $g.FillPath((New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(23, 24, 29))), $tile)
+
+    # Below 48 pixels the strokes are thicker and as large as the tile allows.
+    $shown = @($strokes | Where-Object {
+        $from, $limit = $_.Group -split '(?<=[a-z])(?=\d)'
+        if ($from -eq 'from') { $size -ge $limit } else { $size -le $limit }
+    })
+    $zoom = $size / 512
+    $pen = New-Object Drawing.Pen ([Drawing.Color]::White), $(if ($size -le 64) { 5 } else { 1.5 })
+    if ($size -lt 48) {
+        $x = $shown.Points | Measure-Object X -Minimum -Maximum
+        $y = $shown.Points | Measure-Object Y -Minimum -Maximum
+        $zoom = 0.84 * $size / [Math]::Max($x.Maximum - $x.Minimum, $y.Maximum - $y.Minimum)
+        $pen.Width = (0.7 + 0.0375 * $size) / $zoom - 9
+        $g.TranslateTransform($size / 2, $size / 2)
+        $g.ScaleTransform($zoom, $zoom)
+        $g.TranslateTransform(-($x.Minimum + $x.Maximum) / 2, -($y.Minimum + $y.Maximum) / 2)
+    } else {
+        $g.ScaleTransform($zoom, $zoom)
+    }
+    foreach ($stroke in $shown) {
+        $g.FillPolygon([Drawing.Brushes]::White, $stroke.Points)
+        $g.DrawPolygon($pen, $stroke.Points)
+    }
+
+    $area = New-Object Drawing.Rectangle 0, 0, $size, $size
+    $data = $bitmap.LockBits($area, 'ReadOnly', 'Format32bppArgb')
+    $pixels = New-Object byte[] (4 * $size * $size)
+    [Runtime.InteropServices.Marshal]::Copy($data.Scan0, $pixels, 0, $pixels.Length)
+    $bitmap.UnlockBits($data)
+    $g.Dispose(); $bitmap.Dispose()
+
+    $out = New-Object IO.MemoryStream
+    # The tray shows the small images. They are plain pixels: for a PNG, Windows would load its
+    # image codecs into the program and keep them in memory.
+    if ($size -le 32) {
+        $plain = New-Object IO.BinaryWriter $out
+        $plain.Write([int]40); $plain.Write([int]$size); $plain.Write([int](2 * $size))
+        $plain.Write([int16]1); $plain.Write([int16]32)
+        $plain.Write((New-Object byte[] 24))
+        foreach ($y in ($size - 1)..0) { $plain.Write($pixels, 4 * $size * $y, 4 * $size) }
+        # The mask for displays without transparency, one bit per pixel in rows of 32.
+        $plain.Write((New-Object byte[] ([Math]::Ceiling($size / 32) * 4 * $size)))
+        , @($size, $out.ToArray())
         continue
     }
-    $ms = New-Object System.IO.MemoryStream
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $png = $ms.ToArray(); $ms.Dispose(); $bmp.Dispose()
 
-    $data = New-Object System.IO.MemoryStream
-    $data.Write($png, 0, 8)
-    for ($at = 8; $at -lt $png.Length; $at += $length) {
-        $length = 12 + (([int]$png[$at + 2] -shl 8) -bor $png[$at + 3])
-        $name = [System.Text.Encoding]::ASCII.GetString($png, $at + 4, 4)
-        if ($name -in 'IHDR', 'IDAT', 'IEND') { $data.Write($png, $at, $length) }
+    # Two colours and their soft edges: sixteen shades are plenty and save half the file.
+    $packed = New-Object byte[] ($size * $size / 2)
+    for ($i = 0; $i -lt $size * $size; $i++) {
+        $green, $alpha = $pixels[4 * $i + 1], $pixels[4 * $i + 3]
+        $shade = if ($alpha -lt 255) { $alpha / 255 * 7 } else { 7 + [Math]::Max(0, $green - 24) / 231 * 8 }
+        $packed[$i -shr 1] += [int]$shade -shl $(if ($i % 2) { 0 } else { 4 })
     }
-    $entries += ,@($s, $data.ToArray())
+    $png = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $png.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create(
+        [Windows.Media.Imaging.BitmapSource]::Create(
+            $size, $size, 96, 96, [Windows.Media.PixelFormats]::Indexed4, $palette, $packed, $size / 2)))
+    $png.Save($out)
+    , @($size, $out.ToArray())
 }
 
-$out = New-Object System.IO.MemoryStream
-$w   = New-Object System.IO.BinaryWriter($out)
-$w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$entries.Count)
-$offset = 6 + 16 * $entries.Count
-foreach ($e in $entries) {
-    $s = $e[0] % 256; $d = $e[1]                         # 0 stands for 256
-    $w.Write([byte]$s); $w.Write([byte]$s)
-    $w.Write([byte]0); $w.Write([byte]0)
-    $w.Write([uint16]1); $w.Write([uint16]32)
-    $w.Write([uint32]$d.Length); $w.Write([uint32]$offset)
-    $offset += $d.Length
+$file = New-Object IO.BinaryWriter ([IO.File]::Create("$PSScriptRoot\app.ico"))
+$file.Write([uint16]0); $file.Write([uint16]1); $file.Write([uint16]$images.Count)
+$offset = 6 + 16 * $images.Count
+foreach ($image in $images) {
+    $size, $data = $image
+    $file.Write([byte]($size % 256)); $file.Write([byte]($size % 256))
+    $file.Write([byte]0); $file.Write([byte]0)
+    $file.Write([uint16]1); $file.Write([uint16]32)
+    $file.Write([uint32]$data.Length); $file.Write([uint32]$offset)
+    $offset += $data.Length
 }
-foreach ($e in $entries) { $w.Write($e[1]) }
-$w.Flush()
-[System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'app.ico'), $out.ToArray())
-Write-Host "app.ico written ($($out.Length) bytes)"
+foreach ($image in $images) { $file.Write([byte[]]$image[1]) }
+$file.Close()
